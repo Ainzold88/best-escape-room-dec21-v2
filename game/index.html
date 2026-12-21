@@ -1,0 +1,1170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Drowned Observatory — an escape room</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #060a14; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="The Drowned Observatory escape room. Click objects to examine them, open three chained locks on the door, and escape before the tide fills the room."></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* The Drowned Observatory — a one-room escape game in a single offline file.
+   Chain of three locks on the escape door:
+     1. Symbol dial   — its order is hidden in plain sight in the stained-glass mosaic.
+        Opening it pops a door compartment holding a brass crank.
+     2. Keypad        — dead until the dial opens. Crank the dome slit so the moonbeam
+        falls on the floor tiles and lights the four-digit code.
+     3. Brass key     — the keypad releases the glass key case; take the key, turn it.
+   Mouse: hover to identify, click to examine / use. Keyboard: Tab + Enter, digits on the
+   keypad, H for a hint, 1-4 to select inventory, M to mute, Esc to close a panel.
+   Sound is synthesized with WebAudio; art is drawn on canvas. No network, no assets. */
+
+const W = 1280, H = 720;
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+let viewScale = 1, viewX = 0, viewY = 0;
+function resize() {
+  canvas.width = innerWidth * devicePixelRatio;
+  canvas.height = innerHeight * devicePixelRatio;
+  viewScale = Math.min(canvas.width / W, canvas.height / H);
+  viewX = (canvas.width - W * viewScale) / 2;
+  viewY = (canvas.height - H * viewScale) / 2;
+}
+addEventListener('resize', resize); resize();
+
+/* ---------------- state ---------------- */
+const SYMBOLS = ['moon', 'star', 'wave', 'comet', 'sun'];
+const DIAL_CODE = ['moon', 'star', 'wave'];       // read off the mosaic, left to right
+const KEYPAD_CODE = '4173';                        // lit by the moonbeam on the floor tiles
+const ITEMS = {
+  crank: { name: 'Brass crank', blurb: 'Fits the dome wheel beside the telescope.' },
+  key:   { name: 'Brass key',   blurb: 'Heavy, warm from the case lamp. For the door.' },
+  token: { name: 'Star token',  blurb: 'A lucky brass star. Someone hid it in the globe.' },
+};
+function freshState() {
+  return {
+    dial: [4, 3, 0], dialOpen: false,          // sun, comet, moon
+    hasCrank: false, beamOn: false, beamAnim: 0,
+    entry: '', keypadOpen: false, keypadShake: 0, wrongCodes: 0,
+    hasKey: false, hasToken: false, escaped: false,
+    inventory: [], selected: null,
+    overlay: null,                              // dial | keypad | chart | logbook | mosaic | telescope | help
+    message: 'The tide slammed the observatory door and its three locks clicked shut. Find a way out.',
+    objective: 'Examine the room. Three locks hold the door.',
+    hintsUsed: 0, hintLevel: 0, stall: 0, stallWarned: false,
+    seconds: 0, started: false, lanternWarm: true, grateMoved: false,
+    unlockFlash: 0, doorAnim: 0,
+  };
+}
+let S = freshState();
+const shotName = new URLSearchParams(location.search).get('shot');
+let shotMode = !!shotName;
+let clickables = [];   // rebuilt every frame: {x,y,w,h,label,fn}
+let hover = null, mouse = { x: -99, y: -99 };
+let focusIdx = -1;
+
+function say(msg) { S.message = msg; statusEl.textContent = msg; }
+function progress(objective, msg) {
+  S.objective = objective; S.stall = 0; S.stallWarned = false; S.hintLevel = 0;
+  if (msg) say(msg);
+}
+function give(item) { if (!S.inventory.includes(item)) S.inventory.push(item); }
+
+/* ---------------- audio (all synthesized) ---------------- */
+let AC = null, muted = false, rainGain = null;
+function audio() {
+  if (AC) { if (AC.state === 'suspended') AC.resume(); return AC; }
+  try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return null; }
+  // looping filtered noise = rain on the dome
+  const len = AC.sampleRate * 2, buf = AC.createBuffer(1, len, AC.sampleRate);
+  const d = buf.getChannelData(0); let last = 0;
+  for (let i = 0; i < len; i++) { const w = Math.random() * 2 - 1; last = (last + 0.02 * w) / 1.02; d[i] = last * 3.2; }
+  const src = AC.createBufferSource(); src.buffer = buf; src.loop = true;
+  const f = AC.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 900;
+  rainGain = AC.createGain(); rainGain.gain.value = muted ? 0 : 0.05;
+  src.connect(f).connect(rainGain).connect(AC.destination); src.start();
+  return AC;
+}
+function tone(freq, dur, type, vol, slideTo, delay) {
+  if (!audio() || muted) return;
+  const t = AC.currentTime + (delay || 0);
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type || 'sine'; o.frequency.setValueAtTime(freq, t);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+  g.gain.setValueAtTime(vol || 0.12, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(AC.destination); o.start(t); o.stop(t + dur + 0.02);
+}
+function noiseBurst(dur, vol, freq) {
+  if (!audio() || muted) return;
+  const len = AC.sampleRate * dur, buf = AC.createBuffer(1, len, AC.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+  const src = AC.createBufferSource(); src.buffer = buf;
+  const f = AC.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = freq || 400;
+  const g = AC.createGain(); g.gain.value = vol;
+  src.connect(f).connect(g).connect(AC.destination); src.start();
+}
+const sfx = {
+  click: () => tone(660, 0.06, 'triangle', 0.06),
+  tick:  () => { tone(1200, 0.03, 'square', 0.03); noiseBurst(0.03, 0.05, 2400); },
+  beep:  (n) => tone(520 + n * 60, 0.09, 'sine', 0.09),
+  deny:  () => { tone(160, 0.22, 'sawtooth', 0.07, 110); tone(160, 0.22, 'sawtooth', 0.07, 110, 0.26); },
+  clunk: () => { tone(90, 0.3, 'sine', 0.22, 45); noiseBurst(0.12, 0.16, 300); tone(880, 0.35, 'triangle', 0.08, null, 0.08); },
+  pickup:() => { tone(740, 0.1, 'triangle', 0.09); tone(1108, 0.16, 'triangle', 0.09, null, 0.09); },
+  creak: () => tone(140, 0.9, 'sawtooth', 0.035, 210),
+  drip:  () => tone(1500 + Math.random() * 700, 0.09, 'sine', 0.025, 700),
+  win:   () => [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.55, 'triangle', 0.11, null, i * 0.14)),
+};
+
+/* ---------------- drawing helpers ---------------- */
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function rect(x, y, w, h, fill) { ctx.fillStyle = fill; ctx.fillRect(x, y, w, h); }
+function circ(x, y, r, fill) { ctx.fillStyle = fill; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill(); }
+function line(x1, y1, x2, y2, stroke, w) {
+  ctx.strokeStyle = stroke; ctx.lineWidth = w || 1;
+  ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+}
+function text(str, x, y, size, color, align, font, weight) {
+  ctx.fillStyle = color; ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle';
+  ctx.font = (weight || '') + ' ' + size + 'px ' + (font || 'Georgia, serif');
+  ctx.fillText(str, x, y);
+}
+function wrap(str, x, y, maxW, lh, size, color, align) {
+  ctx.font = size + 'px Georgia, serif'; ctx.fillStyle = color;
+  ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle';
+  const words = str.split(' '); let row = '', yy = y;
+  for (const w of words) {
+    if (ctx.measureText(row + w).width > maxW && row) { ctx.fillText(row.trim(), x, yy); yy += lh; row = ''; }
+    row += w + ' ';
+  }
+  if (row.trim()) ctx.fillText(row.trim(), x, yy);
+  return yy;
+}
+function grad(x, y, w, h, stops, vertical) {
+  const g = vertical === false ? ctx.createLinearGradient(x, y, x + w, y)
+                               : ctx.createLinearGradient(x, y, x, y + h);
+  for (const [o, c] of stops) g.addColorStop(o, c);
+  return g;
+}
+/* deterministic pseudo-random for stars / bricks so frames are stable */
+function rng(seed) { let s = seed; return () => { s = (s * 16807) % 2147483647; return (s - 1) / 2147483646; }; }
+
+function drawSymbol(kind, x, y, r, color) {
+  ctx.save(); ctx.translate(x, y); ctx.fillStyle = color; ctx.strokeStyle = color;
+  if (kind === 'moon') {
+    ctx.beginPath(); ctx.arc(0, 0, r, 0.6, 5.7); ctx.arc(r * 0.45, -r * 0.2, r * 0.78, 5.5, 0.9, true);
+    ctx.closePath(); ctx.fill();
+  } else if (kind === 'star' || kind === 'sun') {
+    const points = kind === 'star' ? 5 : 8, inner = kind === 'star' ? 0.45 : 0.62;
+    ctx.beginPath();
+    for (let i = 0; i < points * 2; i++) {
+      const a = i * Math.PI / points - Math.PI / 2, rad = i % 2 ? r * inner : r;
+      const px = Math.cos(a) * rad, py = Math.sin(a) * rad;
+      i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+    }
+    ctx.closePath(); ctx.fill();
+    if (kind === 'sun') circ(0, 0, r * 0.32, 'rgba(122,82,16,0.55)');
+  } else if (kind === 'wave') {
+    ctx.lineWidth = r * 0.24; ctx.lineCap = 'round';
+    for (const dy of [-r * 0.42, r * 0.18]) {
+      ctx.beginPath();
+      for (let i = 0; i <= 24; i++) {
+        const px = -r + 2 * r * i / 24, py = dy + Math.sin(i / 24 * Math.PI * 2) * r * 0.26;
+        i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+      }
+      ctx.stroke();
+    }
+  } else if (kind === 'comet') {
+    circ(r * 0.42, -r * 0.42, r * 0.4, color);
+    ctx.lineWidth = r * 0.16; ctx.lineCap = 'round';
+    for (const [dx, dy] of [[-0.15, 0.1], [0.05, 0.32], [-0.38, -0.05]]) {
+      ctx.beginPath(); ctx.moveTo(r * 0.25, -r * 0.25); ctx.lineTo(-r * 0.95, r * (0.75 + dy)); ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+function drawPadlock(x, y, s, open, color) {
+  ctx.save(); ctx.translate(x, y);
+  ctx.strokeStyle = color; ctx.lineWidth = s * 0.16;
+  ctx.beginPath();
+  if (open) ctx.arc(s * 0.18, -s * 0.28, s * 0.34, Math.PI, Math.PI * 1.95);
+  else ctx.arc(0, -s * 0.22, s * 0.34, Math.PI, 0);
+  ctx.stroke();
+  rr(-s * 0.5, -s * 0.24, s, s * 0.86, s * 0.14); ctx.fillStyle = color; ctx.fill();
+  circ(0, s * 0.12, s * 0.13, '#10182b'); rect(-s * 0.05, s * 0.12, s * 0.1, s * 0.3, '#10182b');
+  ctx.restore();
+}
+function drawItemIcon(item, x, y, s) {
+  ctx.save(); ctx.translate(x, y);
+  if (item === 'crank') {
+    ctx.strokeStyle = '#e8b34b'; ctx.lineWidth = s * 0.13; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.arc(-s * 0.12, 0, s * 0.34, 0, 7); ctx.stroke();
+    line(-s * 0.12, 0, s * 0.34, 0, '#e8b34b', s * 0.13);
+    line(s * 0.34, 0, s * 0.34, -s * 0.34, '#c98f2e', s * 0.15);
+    circ(-s * 0.12, 0, s * 0.1, '#8a5f1c');
+  } else if (item === 'key') {
+    ctx.strokeStyle = '#f0c35c'; ctx.lineWidth = s * 0.12; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.arc(-s * 0.3, 0, s * 0.26, 0, 7); ctx.stroke();
+    line(-s * 0.05, 0, s * 0.48, 0, '#f0c35c', s * 0.12);
+    line(s * 0.3, 0, s * 0.3, s * 0.26, '#f0c35c', s * 0.11);
+    line(s * 0.48, 0, s * 0.48, s * 0.34, '#f0c35c', s * 0.11);
+  } else if (item === 'token') {
+    circ(0, 0, s * 0.46, '#c98f2e'); circ(0, 0, s * 0.4, '#e8b34b');
+    drawSymbol('star', 0, 0, s * 0.3, '#7a5210');
+  }
+  ctx.restore();
+}
+
+/* ---------------- the room ---------------- */
+const FLOOR_Y = 556, BAR_Y = 632;
+function drawRoom(t) {
+  // night sky through dome + wall
+  rect(0, 54, W, BAR_Y - 54, grad(0, 54, W, BAR_Y - 54, [[0, '#1b2745'], [0.55, '#141d33'], [1, '#0d1424']]));
+  // stone bricks
+  const R = rng(42);
+  for (let row = 0; row < 13; row++) {
+    const y = 120 + row * 36, off = row % 2 ? 44 : 0;
+    for (let x = -44 + off; x < W; x += 88) {
+      const v = R() * 0.05;
+      rect(x + 2, y + 2, 84, 32, 'rgba(255,255,255,' + v.toFixed(3) + ')');
+      ctx.strokeStyle = 'rgba(0,0,0,0.35)'; ctx.lineWidth = 1; ctx.strokeRect(x + 2, y + 2, 84, 32);
+    }
+  }
+  drawDome(t);
+  drawPorthole(t);
+  drawMosaic(t);
+  drawBookshelf(t);
+  drawChart(t);
+  drawTable(t);
+  drawTelescope(t);
+  drawCrankWheel(t);
+  drawTideGauge(t);
+  drawKeyCase(t);
+  drawKeypadUnit(t);
+  drawDoor(t);
+  drawFloor(t);
+  drawLantern(t);
+  // vignette
+  const vg = ctx.createRadialGradient(640, 340, 380, 640, 340, 820);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(2,4,10,0.55)');
+  rect(0, 54, W, BAR_Y - 54, vg);
+}
+function drawDome(t) {
+  // great dome arc with a slit; the slit (and moonbeam) swings when cranked
+  ctx.save();
+  ctx.beginPath(); ctx.arc(640, 560, 560, Math.PI, 0); ctx.lineTo(1200, 560); ctx.lineTo(80, 560); ctx.closePath();
+  ctx.clip();
+  rect(80, 0, 1120, 560, grad(0, 0, 0, 560, [[0, '#0a1226'], [1, '#1a2748']]));
+  const R = rng(7);
+  for (let i = 0; i < 150; i++) {
+    const x = 90 + R() * 1100, y = 58 + R() * 300, tw = 0.35 + 0.65 * Math.abs(Math.sin(t * 0.9 + i));
+    circ(x, y, R() * 1.5 + 0.4, 'rgba(220,232,255,' + (0.75 * tw).toFixed(2) + ')');
+  }
+  // dome ribs
+  ctx.strokeStyle = 'rgba(120,140,190,0.35)'; ctx.lineWidth = 5;
+  for (let i = 0; i <= 8; i++) {
+    const a = Math.PI + i * Math.PI / 8;
+    ctx.beginPath(); ctx.arc(640, 560, 560, a, a + 0.001); ctx.stroke();
+    line(640, 560, 640 + Math.cos(a) * 560, 560 + Math.sin(a) * 560, 'rgba(120,140,190,0.20)', 4);
+  }
+  for (const r of [180, 320, 450]) {
+    ctx.beginPath(); ctx.arc(640, 560, r, Math.PI, 0);
+    ctx.strokeStyle = 'rgba(120,140,190,0.25)'; ctx.lineWidth = 4; ctx.stroke();
+  }
+  // slit: a bright wedge whose angle follows beamAnim
+  const slitA = -Math.PI / 2 + 0.85 - S.beamAnim * 0.85;   // swings from east to overhead
+  ctx.save(); ctx.translate(640, 560); ctx.rotate(slitA);
+  rect(-34, -560, 68, 560, 'rgba(190,214,255,0.20)');
+  rect(-34, -560, 6, 560, '#8fa3cc'); rect(28, -560, 6, 560, '#8fa3cc');
+  ctx.restore();
+  // moon near the slit end
+  const mx = 640 + Math.cos(slitA) * 470, my = 560 + Math.sin(slitA) * 470;
+  const glow = ctx.createRadialGradient(mx, my, 4, mx, my, 90);
+  glow.addColorStop(0, 'rgba(230,240,255,0.85)'); glow.addColorStop(1, 'rgba(230,240,255,0)');
+  circ(mx, my, 90, glow); circ(mx, my, 26, '#e9f1ff'); circ(mx - 8, my - 5, 5, '#c9d6ee'); circ(mx + 9, my + 8, 4, '#c9d6ee');
+  // rain streaks falling through the crack
+  ctx.strokeStyle = 'rgba(170,200,240,0.4)'; ctx.lineWidth = 1.4;
+  const RR = rng(99);
+  for (let i = 0; i < 46; i++) {
+    const bx = 560 + RR() * 320, sp = 260 + RR() * 220, ph = RR() * 500;
+    const y = 60 + ((ph + t * sp) % 480);
+    line(bx + y * 0.08, y, bx + y * 0.08 - 4, y + 15, 'rgba(170,200,240,0.35)', 1.4);
+  }
+  ctx.restore();
+  ctx.beginPath(); ctx.arc(640, 560, 560, Math.PI, 0);
+  ctx.strokeStyle = '#3d4f7d'; ctx.lineWidth = 7; ctx.stroke();
+}
+function drawPorthole(t) {
+  circ(345, 108, 40, '#2a3757'); circ(345, 108, 33, '#0a1526');
+  const R = rng(5);
+  for (let i = 0; i < 22; i++) circ(318 + R() * 54, 82 + R() * 52, 1.1, 'rgba(220,232,255,0.8)');
+  drawSymbol('moon', 358, 96, 11, '#e9f1ff');
+  ctx.strokeStyle = '#54679c'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(345, 108, 40, 0, 7); ctx.stroke();
+  for (let i = 0; i < 8; i++) {
+    const a = i * Math.PI / 4;
+    circ(345 + Math.cos(a) * 36, 108 + Math.sin(a) * 36, 2.4, '#8fa3cc');
+  }
+  // rain beads running down the glass
+  for (let i = 0; i < 5; i++) {
+    const x = 326 + i * 10, y = 84 + ((t * (14 + i * 5) + i * 23) % 46);
+    circ(x, y, 1.8, 'rgba(190,215,250,0.85)');
+  }
+}
+function drawMosaic(t) {
+  // stained-glass triptych above the door — the dial order, in plain sight
+  const x = 972, y = 66, w = 216, h = 112;
+  rr(x - 6, y - 6, w + 12, h + 12, 14); ctx.fillStyle = '#2a3757'; ctx.fill();
+  const panes = ['#274b8f', '#6d2b6e', '#0f6e6a'];
+  DIAL_CODE.forEach((sym, i) => {
+    const px = x + 8 + i * 68;
+    rr(px, y + 8, 60, 72, 8);
+    ctx.fillStyle = grad(px, y, 60, 72, [[0, panes[i]], [1, '#101a30']]); ctx.fill();
+    ctx.strokeStyle = '#c9a24d'; ctx.lineWidth = 2; ctx.stroke();
+    const shimmer = 0.85 + 0.15 * Math.sin(t * 1.6 + i * 2);
+    ctx.save(); ctx.globalAlpha = shimmer;
+    drawSymbol(sym, px + 30, y + 44, 21, '#ffe9a8');
+    ctx.restore();
+    text(String(i + 1), px + 30, y + 94, 13, '#9fb2d8', 'center', 'Georgia, serif', 'bold');
+  });
+  text('· read the glass ·', x + w / 2, y + h - 2, 12, '#7e90b8', 'center');
+}
+function drawBookshelf(t) {
+  const x = 36, y = 176, w = 176, h = 380;
+  rect(x, y, w, h, '#2c1e12'); rect(x + 6, y + 6, w - 12, h - 12, '#3a2817');
+  const R = rng(31), cols = ['#7a2e2e', '#27506e', '#2e6e4a', '#8a6a24', '#4a2e6e', '#6e3a27', '#20555e'];
+  for (let shelf = 0; shelf < 4; shelf++) {
+    const sy = y + 16 + shelf * 92;
+    let bx = x + 14;
+    while (bx < x + w - 26) {
+      const bw = 13 + R() * 12, bh = 56 + R() * 18;
+      if (R() < 0.12) { bx += 16; continue; }
+      rect(bx, sy + 74 - bh, bw, bh, cols[Math.floor(R() * cols.length)]);
+      rect(bx + 2, sy + 74 - bh + 6, bw - 4, 3, 'rgba(240,210,140,0.55)');
+      rect(bx + 2, sy + 74 - bh + bh - 12, bw - 4, 3, 'rgba(240,210,140,0.4)');
+      bx += bw + 2;
+    }
+    rect(x + 8, sy + 74, w - 16, 7, '#241708');
+  }
+  // one red book pulled halfway out
+  rect(x + 118, y + 16 + 74 - 66, 18, 66, '#a83232');
+  rect(x + 121, y + 16 + 74 - 58, 12, 3, '#ffd98a');
+  text('STAR ATLASES', x + w / 2, y - 12, 12, '#8fa3cc', 'center', 'Georgia, serif', 'bold');
+}
+function drawChart(t) {
+  const x = 238, y = 168, w = 196, h = 196;
+  rect(x - 5, y - 5, w + 10, h + 10, '#4a3517');
+  rect(x, y, w, h, grad(x, y, w, h, [[0, '#e8dcc0'], [1, '#d8c8a4']]));
+  text('CHART OF THE TIDE SKY', x + w / 2, y + 18, 13, '#4a3517', 'center', 'Georgia, serif', 'bold');
+  const stars = [[40, 60], [78, 44], [112, 70], [96, 108], [140, 96], [162, 130], [120, 148], [70, 140], [44, 112]];
+  ctx.strokeStyle = 'rgba(74,53,23,0.55)'; ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  stars.forEach(([sx, sy], i) => i ? ctx.lineTo(x + sx, y + sy) : ctx.moveTo(x + sx, y + sy));
+  ctx.stroke();
+  stars.forEach(([sx, sy], i) => {
+    drawSymbol('star', x + sx, y + sy, i % 3 ? 5 : 8, '#7a5210');
+  });
+  // red-circled stars: a decoy / flavour, magnitudes noted
+  ctx.strokeStyle = 'rgba(168,50,50,0.8)'; ctx.lineWidth = 2;
+  for (const i of [1, 4, 6]) { ctx.beginPath(); ctx.arc(x + stars[i][0], y + stars[i][1], 13, 0, 7); ctx.stroke(); }
+  text('magnitudes lie. trust the glass.', x + w / 2, y + h - 16, 12.5, '#8a3a2a', 'center');
+  // pins
+  circ(x + 10, y + 10, 4, '#a83232'); circ(x + w - 10, y + 10, 4, '#a83232');
+}
+function drawTable(t) {
+  const x = 232, y = 452;
+  rect(x, y, 232, 14, '#4a3018'); rect(x + 12, y + 14, 14, 90, '#38240f'); rect(x + 206, y + 14, 14, 90, '#38240f');
+  rect(x, y - 4, 232, 6, '#5d3f20');
+  // logbook, open
+  ctx.save(); ctx.translate(x + 62, y - 12); ctx.rotate(-0.04);
+  rect(-46, -14, 92, 30, '#e8dcc0'); line(0, -14, 0, 16, '#b8a67e', 2);
+  ctx.strokeStyle = 'rgba(74,53,23,0.6)'; ctx.lineWidth = 1.4;
+  for (let i = 0; i < 4; i++) { line(-40, -7 + i * 6, -6, -7 + i * 6, 'rgba(74,53,23,0.55)', 1.4); line(6, -7 + i * 6, 40, -7 + i * 6, 'rgba(74,53,23,0.55)', 1.4); }
+  ctx.restore();
+  text('logbook', x + 62, y + 30, 12, '#8fa3cc', 'center');
+  // globe with a secret
+  const gx = x + 168, gy = y - 44;
+  circ(gx, gy, 34, grad(gx - 34, gy - 34, 68, 68, [[0, '#3a7ca8'], [1, '#173d5c']]));
+  ctx.fillStyle = '#3f8a5a';
+  ctx.beginPath(); ctx.ellipse(gx - 12, gy - 8, 14, 9, 0.6, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(gx + 14, gy + 12, 11, 7, -0.4, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(gx + 4, gy - 20, 8, 5, 0.2, 0, 7); ctx.fill();
+  ctx.strokeStyle = '#c9a24d'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.arc(gx, gy, 38, 0.5, 2.6); ctx.stroke();
+  rect(gx - 4, gy + 32, 8, 14, '#4a3018'); rect(gx - 20, gy + 44, 40, 6, '#38240f');
+  if (!S.hasToken) drawSymbol('star', gx + 22, gy - 24, 6, 'rgba(255,217,138,' + (0.55 + 0.45 * Math.sin(t * 3)).toFixed(2) + ')');
+  // candle stub
+  rect(x + 112, y - 22, 10, 18, '#e8e0cc'); circ(x + 117, y - 27, 4 + Math.sin(t * 9) * 0.7, '#ffb84d');
+  const cg = ctx.createRadialGradient(x + 117, y - 27, 2, x + 117, y - 27, 60);
+  cg.addColorStop(0, 'rgba(255,180,80,0.35)'); cg.addColorStop(1, 'rgba(255,180,80,0)');
+  circ(x + 117, y - 27, 60, cg);
+}
+function drawTelescope(t) {
+  const px = 648, py = 470;   // mount pivot
+  // tripod
+  line(px, py, px - 78, FLOOR_Y, '#2c2114', 11); line(px, py, px + 82, FLOOR_Y, '#2c2114', 11);
+  line(px, py, px + 4, FLOOR_Y, '#382a18', 9);
+  circ(px, py, 17, '#6e521f'); circ(px, py, 10, '#c9a24d');
+  // tube aimed at the slit; swings a little when the beam turns on
+  const ang = -0.92 + S.beamAnim * 0.22;
+  ctx.save(); ctx.translate(px, py - 14); ctx.rotate(ang);
+  const tube = grad(0, -26, 0, 52, [[0, '#e8c877'], [0.45, '#a87f34'], [1, '#6e521f']]);
+  rr(-70, -24, 300, 48, 20); ctx.fillStyle = tube; ctx.fill();
+  rr(196, -29, 42, 58, 10); ctx.fillStyle = '#8a6425'; ctx.fill();
+  circ(238, 0, 24, '#bfe0ff'); circ(238, 0, 17, '#5d8fc9'); circ(232, -6, 6, 'rgba(255,255,255,0.85)');
+  for (const bx of [-40, 60, 150]) rect(bx, -27, 12, 54, '#5d451a');
+  rr(-104, -13, 38, 26, 8); ctx.fillStyle = '#4a3517'; ctx.fill();   // eyepiece
+  circ(-106, 0, 9, '#2c1e0c');
+  // finder scope
+  rr(30, -44, 120, 15, 7); ctx.fillStyle = '#8a6425'; ctx.fill();
+  ctx.restore();
+  text('the great refractor', px + 6, FLOOR_Y + 18, 12, '#7186b0', 'center');
+}
+function drawCrankWheel(t) {
+  const x = 492, y = 402, r = 40;
+  rect(x - 10, y - 58, 20, 116, '#2a3757');
+  const spin = S.beamOn ? S.beamAnim * Math.PI * 4 : 0;
+  ctx.save(); ctx.translate(x, y); ctx.rotate(spin);
+  ctx.strokeStyle = S.hasCrank && !S.beamOn ? '#e8b34b' : '#7e90b8'; ctx.lineWidth = 7;
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, 7); ctx.stroke();
+  for (let i = 0; i < 4; i++) {
+    const a = i * Math.PI / 2;
+    line(0, 0, Math.cos(a) * r, Math.sin(a) * r, '#7e90b8', 5);
+    circ(Math.cos(a) * r, Math.sin(a) * r, 6, '#54679c');
+  }
+  ctx.restore();
+  circ(x, y, 11, '#c9a24d');
+  if (!S.hasCrank && !S.beamOn) { /* empty socket */ circ(x, y, 5, '#10182b'); }
+  text('dome wheel', x, y + 62, 12, '#8fa3cc', 'center');
+  if (S.hasCrank && !S.beamOn) {
+    ctx.save(); ctx.globalAlpha = 0.55 + 0.45 * Math.sin(t * 4);
+    ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.arc(x, y, r + 9, 0, 7); ctx.stroke(); ctx.restore();
+  }
+}
+function drawTideGauge(t) {
+  const x = 846, y = 196, h = 330;
+  rr(x - 8, y - 26, 44, h + 40, 10); ctx.fillStyle = '#1c2947'; ctx.fill();
+  text('TIDE', x + 14, y - 12, 12, '#9fb2d8', 'center', 'Georgia, serif', 'bold');
+  rr(x, y, 28, h, 8); ctx.fillStyle = 'rgba(160,200,240,0.13)'; ctx.fill();
+  const level = Math.min(0.86, 0.34 + S.seconds / 900);   // rises slowly, never floods you out
+  const wy = y + h - level * h + Math.sin(t * 1.8) * 2;
+  ctx.save(); rr(x, y, 28, h, 8); ctx.clip();
+  rect(x, wy, 28, y + h - wy, grad(x, wy, 28, h, [[0, '#2e7ca8'], [1, '#123a5c']]));
+  ctx.restore();
+  for (let i = 0; i <= 6; i++) {
+    const ty = y + h - i * h / 6;
+    line(x + 28, ty, x + 36, ty, i === 6 ? '#e86a6a' : '#7186b0', 2);
+  }
+  text('metres', x + 14, y + h + 22, 11, '#7186b0', 'center');
+}
+function drawKeyCase(t) {
+  const x = 892, y = 196, w = 66, h = 96;
+  rr(x - 5, y - 5, w + 10, h + 10, 10); ctx.fillStyle = '#2a3757'; ctx.fill();
+  rect(x, y, w, h, grad(x, y, w, h, [[0, '#1a2748'], [1, '#0d1626']]));
+  const lamp = ctx.createRadialGradient(x + w / 2, y + 26, 2, x + w / 2, y + 26, 70);
+  lamp.addColorStop(0, S.keypadOpen ? 'rgba(140,255,170,0.4)' : 'rgba(255,170,90,0.32)');
+  lamp.addColorStop(1, 'rgba(255,170,90,0)');
+  rect(x, y, w, h, lamp);
+  if (!S.hasKey) drawItemIcon('key', x + w / 2 + 3, y + h / 2 + 8, 46);
+  else text('empty', x + w / 2, y + h / 2, 13, '#54679c', 'center');
+  // glass shine + lock light
+  ctx.fillStyle = 'rgba(200,225,255,0.13)';
+  ctx.beginPath(); ctx.moveTo(x + 8, y + h); ctx.lineTo(x + 30, y); ctx.lineTo(x + 44, y); ctx.lineTo(x + 22, y + h); ctx.fill();
+  circ(x + w / 2, y + 14, 6, S.keypadOpen ? '#5ee88a' : '#e86a6a');
+  text('KEY CASE', x + w / 2, y + h + 20, 11.5, '#8fa3cc', 'center', 'Georgia, serif', 'bold');
+}
+function drawKeypadUnit(t) {
+  const x = 892, y = 336, w = 66, h = 118;
+  rr(x - 5, y - 5, w + 10, h + 10, 10); ctx.fillStyle = '#2a3757'; ctx.fill();
+  rect(x, y, w, h, '#141f38');
+  const live = S.dialOpen && !S.keypadOpen;
+  rr(x + 7, y + 8, w - 14, 22, 4);
+  ctx.fillStyle = S.keypadOpen ? '#14532d' : live ? '#0e3a4a' : '#0a101f'; ctx.fill();
+  text(S.keypadOpen ? 'OPEN' : live ? (S.entry.padEnd(4, '·')) : '····',
+       x + w / 2, y + 20, 15, S.keypadOpen ? '#5ee88a' : live ? '#7ce8ff' : '#3d4f7d',
+       'center', 'ui-monospace, monospace', 'bold');
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 3; c++) {
+    const bx = x + 8 + c * 18, by = y + 38 + r * 19;
+    rr(bx, by, 15, 16, 3);
+    ctx.fillStyle = live ? '#2e4470' : '#1a2748'; ctx.fill();
+    text('123456789*0#'[r * 3 + c], bx + 7.5, by + 8.5, 10.5, live ? '#dbe7ff' : '#54679c', 'center', 'ui-monospace, monospace', 'bold');
+  }
+  if (live) {
+    ctx.save(); ctx.globalAlpha = 0.5 + 0.5 * Math.sin(t * 4);
+    ctx.strokeStyle = '#7ce8ff'; ctx.lineWidth = 2; rr(x - 8, y - 8, w + 16, h + 16, 12); ctx.stroke(); ctx.restore();
+  }
+  text('KEYPAD', x + w / 2, y + h + 20, 11.5, '#8fa3cc', 'center', 'Georgia, serif', 'bold');
+}
+function drawDoor(t) {
+  const x = 980, y = 196, w = 208, h = 360;
+  // stone arch
+  ctx.beginPath();
+  ctx.moveTo(x - 16, y + h); ctx.lineTo(x - 16, y + 60);
+  ctx.quadraticCurveTo(x + w / 2, y - 66, x + w + 16, y + 60);
+  ctx.lineTo(x + w + 16, y + h); ctx.closePath();
+  ctx.fillStyle = '#33436b'; ctx.fill();
+  ctx.strokeStyle = '#54679c'; ctx.lineWidth = 3; ctx.stroke();
+  // dawn glow when open
+  if (S.escaped) {
+    const a = Math.min(1, S.doorAnim);
+    const g = grad(x, y, w, h, [[0, '#ffe9b0'], [0.6, '#ffb84d'], [1, '#e87a4d']]);
+    ctx.save(); ctx.globalAlpha = a; rect(x, y - 30, w, h + 30, g); ctx.restore();
+    drawSymbol('sun', x + w / 2, y + 130, 34, 'rgba(255,250,220,' + a + ')');
+    ctx.fillStyle = 'rgba(20,30,60,' + (0.75 * a) + ')';
+    ctx.beginPath(); ctx.moveTo(x, y + h); ctx.quadraticCurveTo(x + 60, y + h - 90, x + 120, y + h - 40);
+    ctx.quadraticCurveTo(x + 170, y + h - 80, x + w, y + h); ctx.fill();   // headland silhouette
+  }
+  // door leaf, swings (foreshortens) when escaped
+  const swing = S.escaped ? Math.min(1, S.doorAnim) : 0;
+  const dw = w * (1 - swing * 0.82);
+  ctx.save(); ctx.translate(x + w, 0); ctx.scale(1, 1); ctx.translate(-(x + w), 0);
+  const dx = x + w - dw;
+  rect(dx, y, dw, h, grad(dx, y, dw, h, [[0, '#4a5d8a'], [0.5, '#33436b'], [1, '#243254']], false));
+  ctx.strokeStyle = '#141f38'; ctx.lineWidth = 3; ctx.strokeRect(dx, y, dw, h);
+  for (let i = 1; i < 5; i++) line(dx + dw * i / 5, y + 6, dx + dw * i / 5, y + h - 6, 'rgba(0,0,0,0.3)', 2);
+  for (const ry of [y + 26, y + h - 26]) for (let i = 0; i < 6; i++)
+    circ(dx + 16 + i * (dw - 32) / 5, ry, 4.5, '#8fa3cc');
+  if (swing < 0.5) {
+    // three lock plates down the door
+    const locks = [
+      { label: '1 · DIAL', open: S.dialOpen },
+      { label: '2 · KEYPAD', open: S.keypadOpen },
+      { label: '3 · KEY', open: S.escaped },
+    ];
+    locks.forEach((lk, i) => {
+      const ly = y + 58 + i * 62;
+      rr(dx + 12, ly - 24, dw - 24, 48, 9);
+      ctx.fillStyle = lk.open ? 'rgba(20,83,45,0.85)' : 'rgba(13,20,38,0.88)'; ctx.fill();
+      ctx.strokeStyle = lk.open ? '#5ee88a' : '#c9a24d'; ctx.lineWidth = 2; ctx.stroke();
+      drawPadlock(dx + 36, ly, 24, lk.open, lk.open ? '#5ee88a' : '#e8b34b');
+      text(lk.label, dx + 56, ly - 7, 15, lk.open ? '#a8f0c0' : '#ffe9a8', 'left', 'Georgia, serif', 'bold');
+      text(lk.open ? 'open' : 'locked', dx + 56, ly + 13, 12.5, lk.open ? '#5ee88a' : '#9fb2d8', 'left');
+    });
+    // dial rings peeking on the first plate, clear of its label
+    S.dial.forEach((v, i) => {
+      const rx = dx + 136 + i * 24, ry = y + 58;
+      circ(rx, ry, 10.5, '#10182b');
+      ctx.strokeStyle = '#c9a24d'; ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.arc(rx, ry, 10.5, 0, 7); ctx.stroke();
+      drawSymbol(SYMBOLS[v], rx, ry, 7, S.dialOpen ? '#5ee88a' : '#ffe9a8');
+    });
+    // keyhole + handle
+    circ(dx + dw - 42, y + 268, 17, '#10182b');
+    ctx.strokeStyle = '#c9a24d'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(dx + dw - 42, y + 268, 17, 0, 7); ctx.stroke();
+    circ(dx + dw - 42, y + 262, 5.5, '#e8b34b'); rect(dx + dw - 45, y + 262, 6, 13, '#e8b34b');
+    if (S.hasKey && !S.escaped) {
+      ctx.save(); ctx.globalAlpha = 0.55 + 0.45 * Math.sin(t * 4);
+      ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(dx + dw - 42, y + 268, 25, 0, 7); ctx.stroke(); ctx.restore();
+    }
+    text('ESCAPE DOOR', dx + dw / 2, y + h - 52, 15, '#9fb2d8', 'center', 'Georgia, serif', 'bold');
+  }
+  ctx.restore();
+  if (S.unlockFlash > 0) {
+    ctx.save(); ctx.globalAlpha = S.unlockFlash * 0.35;
+    rect(x, y - 30, w, h + 30, '#ffe9a8'); ctx.restore();
+  }
+}
+function drawFloor(t) {
+  rect(0, FLOOR_Y, W, BAR_Y - FLOOR_Y, grad(0, FLOOR_Y, 0, BAR_Y - FLOOR_Y, [[0, '#243254'], [1, '#10182b']]));
+  // perspective tile lines
+  for (let i = 0; i <= 12; i++) {
+    const x = i * (W / 12);
+    line(640 + (x - 640) * 0.72, FLOOR_Y, x, BAR_Y, 'rgba(120,140,190,0.22)', 1.6);
+  }
+  for (const [yy, a] of [[572, 0.16], [594, 0.2], [618, 0.24]])
+    line(0, yy, W, yy, 'rgba(120,140,190,' + a + ')', 1.6);
+  // flood water sheen + puddles
+  const waterA = 0.16 + Math.min(0.2, S.seconds / 2400);
+  rect(0, FLOOR_Y + 26, W, BAR_Y - FLOOR_Y - 26, 'rgba(46,124,168,' + waterA.toFixed(2) + ')');
+  for (const [px, py, pr] of [[330, 606, 120], [700, 618, 150], [1050, 604, 110]]) {
+    ctx.save(); ctx.translate(px, py); ctx.scale(1, 0.22);
+    const g = ctx.createRadialGradient(0, 0, 4, 0, 0, pr);
+    g.addColorStop(0, 'rgba(140,200,250,0.34)'); g.addColorStop(1, 'rgba(140,200,250,0)');
+    circ(0, 0, pr, g); ctx.restore();
+    // ripple rings from drips
+    for (let i = 0; i < 2; i++) {
+      const ph = (t * 0.5 + i * 0.5 + px / 900) % 1;
+      ctx.save(); ctx.translate(px - 30 + i * 55, py); ctx.scale(1, 0.24);
+      ctx.strokeStyle = 'rgba(190,225,255,' + (0.5 * (1 - ph)).toFixed(2) + ')'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(0, 0, 6 + ph * 34, 0, 7); ctx.stroke(); ctx.restore();
+    }
+  }
+  // drain grate
+  const gx = 566, gy = 592;
+  rr(gx, gy, 96, 30, 6); ctx.fillStyle = '#141f38'; ctx.fill();
+  ctx.strokeStyle = '#54679c'; ctx.lineWidth = 2; ctx.stroke();
+  for (let i = 0; i < 6; i++) line(gx + 12 + i * 15, gy + 4, gx + 12 + i * 15, gy + 26, '#3d4f7d', 5);
+  // moonbeam + glowing code tiles
+  if (S.beamAnim > 0.02) {
+    const a = S.beamAnim;
+    ctx.save(); ctx.globalAlpha = 0.34 * a;
+    const bg = grad(0, 60, 0, 620, [[0, '#dbeaff'], [1, '#8fc3ff']]);
+    ctx.fillStyle = bg;
+    ctx.beginPath();
+    ctx.moveTo(606, 66); ctx.lineTo(674, 66); ctx.lineTo(806, 620); ctx.lineTo(474, 620);
+    ctx.closePath(); ctx.fill(); ctx.restore();
+    // dust motes in the beam
+    const R = rng(17);
+    for (let i = 0; i < 36; i++) {
+      const my = 110 + ((R() * 480 + t * (6 + R() * 10)) % 480);
+      const spread = 30 + (my - 66) * 0.24;
+      const mx = 640 + (R() * 2 - 1) * spread;
+      circ(mx, my, 1.6, 'rgba(235,245,255,' + (0.55 * a).toFixed(2) + ')');
+    }
+    // four floor tiles light up with digits
+    KEYPAD_CODE.split('').forEach((d, i) => {
+      const tx = 512 + i * 66, ty = 578;
+      ctx.save(); ctx.globalAlpha = a;
+      rr(tx, ty, 56, 44, 7);
+      ctx.fillStyle = 'rgba(190,225,255,0.28)'; ctx.fill();
+      ctx.strokeStyle = '#bfe0ff'; ctx.lineWidth = 2.5; ctx.stroke();
+      text(d, tx + 28, ty + 23, 32, '#ffffff', 'center', 'Georgia, serif', 'bold');
+      ctx.restore();
+    });
+    text('the moonbeam writes on the tiles', 640, 568, 12.5, 'rgba(191,224,255,' + (0.9 * a).toFixed(2) + ')', 'center');
+  }
+}
+function drawLantern(t) {
+  const sway = Math.sin(t * 0.9) * 7, x = 470 + sway, y = 128;
+  line(470, 54, x, y - 26, '#54679c', 2.5);
+  const warm = S.lanternWarm;
+  const g = ctx.createRadialGradient(x, y, 4, x, y, 190);
+  g.addColorStop(0, warm ? 'rgba(255,190,90,0.34)' : 'rgba(140,200,255,0.30)');
+  g.addColorStop(1, 'rgba(255,190,90,0)');
+  circ(x, y, 190, g);
+  rr(x - 17, y - 26, 34, 52, 8); ctx.fillStyle = '#2c2114'; ctx.fill();
+  rr(x - 12, y - 19, 24, 38, 6);
+  ctx.fillStyle = warm ? '#ffcf7a' : '#bfe0ff'; ctx.fill();
+  circ(x, y, 7 + Math.sin(t * 11) * 1.1, warm ? '#fff3d0' : '#ffffff');
+  line(x - 17, y - 26, x + 17, y - 26, '#c9a24d', 4);
+  text('lantern', x, y + 42, 11.5, '#7186b0', 'center');
+}
+
+/* ---------------- HUD + inventory ---------------- */
+function fmtTime(s) {
+  const m = Math.floor(s / 60), ss = Math.floor(s % 60);
+  return String(m).padStart(2, '0') + ':' + String(ss).padStart(2, '0');
+}
+function button(x, y, w, h, label, fn, opts) {
+  opts = opts || {};
+  rr(x, y, w, h, 9);
+  ctx.fillStyle = opts.fill || '#22335c'; ctx.fill();
+  ctx.strokeStyle = opts.stroke || '#54679c'; ctx.lineWidth = opts.pulse ? 3 : 1.6; ctx.stroke();
+  text(label, x + w / 2, y + h / 2 + 1, opts.size || 15, opts.color || '#dbe7ff', 'center', 'Georgia, serif', 'bold');
+  clickables.push({ x, y, w, h, label: opts.tip || label, fn });
+}
+function drawHUD(t) {
+  rect(0, 0, W, 54, '#0a1122'); line(0, 54, W, 54, '#33436b', 2);
+  drawSymbol('moon', 30, 27, 14, '#ffe9a8');
+  text('THE DROWNED OBSERVATORY', 54, 27, 19, '#ffe9a8', 'left', 'Georgia, serif', 'bold');
+  // objective pill
+  rr(356, 9, 470, 36, 18); ctx.fillStyle = '#16233f'; ctx.fill();
+  ctx.strokeStyle = '#33436b'; ctx.lineWidth = 1.4; ctx.stroke();
+  text('◎ ' + S.objective, 591, 28, 14.5, '#bcd2f5', 'center');
+  // lock pips
+  const locks = [['Dial', S.dialOpen], ['Keypad', S.keypadOpen], ['Key', S.escaped]];
+  locks.forEach(([name, open], i) => {
+    const x = 848 + i * 86;
+    drawPadlock(x, 27, 17, open, open ? '#5ee88a' : '#e8b34b');
+    text(name, x + 15, 28, 13.5, open ? '#5ee88a' : '#9fb2d8', 'left', 'Georgia, serif', 'bold');
+  });
+  text('⏱ ' + fmtTime(S.seconds), 1112, 28, 15, '#dbe7ff', 'left', 'ui-monospace, monospace', 'bold');
+  const hintPulse = S.stall > 40 && !S.escaped;
+  button(1188, 9, 38, 36, '?', () => { S.overlay = 'help'; sfx.click(); }, { tip: 'How to play' });
+  button(1136, 9, 44, 36, muted ? '✕♪' : '♪', toggleMute, { tip: 'Sound on/off (M)', size: 17 });
+  // bottom bar: inventory + message + hint
+  rect(0, BAR_Y, W, H - BAR_Y, '#0a1122'); line(0, BAR_Y, W, BAR_Y, '#33436b', 2);
+  text('INVENTORY', 22, BAR_Y + 18, 12.5, '#8fa3cc', 'left', 'Georgia, serif', 'bold');
+  for (let i = 0; i < 4; i++) {
+    const x = 20 + i * 76, y = BAR_Y + 30, item = S.inventory[i];
+    rr(x, y, 66, 50, 10);
+    ctx.fillStyle = item && S.selected === item ? '#3a2c10' : '#16233f'; ctx.fill();
+    ctx.strokeStyle = item && S.selected === item ? '#ffd98a' : '#33436b';
+    ctx.lineWidth = item && S.selected === item ? 2.6 : 1.4; ctx.stroke();
+    if (item) {
+      drawItemIcon(item, x + 33, y + 19, 40);
+      text(ITEMS[item].name.replace('Brass ', '').replace('Star ', ''), x + 33, y + 41, 11.5, '#ffe9a8', 'center', 'Georgia, serif', 'bold');
+      clickables.push({ x, y, w: 66, h: 50, label: ITEMS[item].name + ' — ' + ITEMS[item].blurb, fn: () => selectItem(item) });
+    } else {
+      text(String(i + 1), x + 33, y + 26, 13, '#33436b', 'center', 'ui-monospace, monospace', 'bold');
+    }
+  }
+  // message
+  rr(340, BAR_Y + 12, 700, 64, 12); ctx.fillStyle = '#101b33'; ctx.fill();
+  ctx.strokeStyle = '#26365c'; ctx.lineWidth = 1.2; ctx.stroke();
+  wrap(S.message, 362, BAR_Y + 32, 656, 21, 16.5, '#e6eefc');
+  button(1062, BAR_Y + 16, 196, 56, hintPulse ? '💡 Hint — stuck?' : '💡 Hint  (H)', useHint,
+         { pulse: hintPulse, stroke: hintPulse ? '#ffd98a' : '#54679c', fill: hintPulse ? '#3a2c10' : '#22335c', size: 17 });
+}
+function toggleMute() {
+  muted = !muted;
+  if (rainGain) rainGain.gain.value = muted ? 0 : 0.05;
+  say(muted ? 'Sound off. Just the tide, silently rising.' : 'Sound on: rain on the dome, drips in the dark.');
+}
+function selectItem(item) {
+  S.selected = S.selected === item ? null : item;
+  sfx.click();
+  say(S.selected ? ITEMS[item].name + ' in hand. ' + ITEMS[item].blurb
+                 : ITEMS[item].name + ' back in your pocket.');
+}
+
+/* ---------------- hints (escalating, and offered after a stall) ---------------- */
+const HINTS = [
+  [ // dial not open
+    'Something in this room already shows an order of three symbols. Look up, not down.',
+    'The stained glass above the door: moon, star, wave — numbered 1, 2, 3.',
+    'Click the door dial and set the rings to ☾ moon · ★ star · ≈ wave.',
+  ],
+  [ // crank / beam
+    'The dial compartment gave you a tool. What in here turns?',
+    'Select the brass crank, then click the dome wheel beside the telescope.',
+    'Crank the dome slit overhead: the moonbeam will write the keypad code on the floor tiles.',
+  ],
+  [ // keypad
+    'The keypad is awake now. Its code is somewhere the light touches.',
+    'Read the four glowing floor tiles left to right, then click the keypad.',
+    'The tiles read 4 · 1 · 7 · 3. Type them on the keypad (keyboard works too).',
+  ],
+  [ // key
+    'A green light, somewhere right of the door…',
+    'The keypad released the glass key case. Click it and take the brass key.',
+    'Take the key, then click the escape door keyhole. Dawn is waiting.',
+  ],
+];
+function stageIndex() {
+  if (!S.dialOpen) return 0;
+  if (!S.beamOn) return 1;
+  if (!S.keypadOpen) return 2;
+  return 3;
+}
+function useHint() {
+  if (S.escaped) { say('You are out. The tide can keep the observatory.'); return; }
+  const lvl = Math.min(2, S.hintLevel);
+  S.hintLevel++; S.hintsUsed++; S.stall = 0; S.stallWarned = false;
+  sfx.pickup();
+  say('Hint ' + (lvl + 1) + '/3: ' + HINTS[stageIndex()][lvl]);
+}
+
+/* ---------------- interactions ---------------- */
+function openDial() {
+  if (S.dialOpen) { say('The symbol dial hangs open. Moon, star, wave — the glass never lied.'); return; }
+  S.overlay = 'dial'; sfx.click();
+  say('Three brass rings, five symbols each. Somewhere, the order is written in plain sight.');
+}
+function cycleRing(i, dir) {
+  S.dial[i] = (S.dial[i] + dir + SYMBOLS.length) % SYMBOLS.length;
+  sfx.tick();
+  if (S.dial.every((v, j) => SYMBOLS[v] === DIAL_CODE[j])) {
+    S.dialOpen = true; S.unlockFlash = 1; give('crank'); S.selected = 'crank';
+    sfx.clunk(); setTimeout(() => sfx.pickup(), 220);
+    S.overlay = null;
+    progress('Lock 1 open. Use the crank on the dome wheel.',
+      'CLUNK. The dial lock springs open and a compartment in the door pops out: a brass crank! The keypad beside the door flickers awake.');
+  }
+}
+function openKeypad() {
+  if (S.keypadOpen) { say('The keypad glows green: OPEN. The key case is released.'); return; }
+  if (!S.dialOpen) {
+    sfx.deny();
+    say('The keypad is dead — no power. It seems wired to the first lock. The dial comes first.');
+    return;
+  }
+  S.overlay = 'keypad'; sfx.click();
+  say(S.beamOn ? 'The keypad hums. Four digits, left to right, as the moonbeam wrote them.'
+               : 'The keypad hums, waiting for four digits. You have not seen them written anywhere… yet.');
+}
+function pressKey(k) {
+  if (k === 'C') { S.entry = ''; sfx.tick(); return; }
+  if (k === 'E') { submitCode(); return; }
+  if (S.entry.length >= 4) return;
+  S.entry += k; sfx.beep(Number(k));
+  if (S.entry.length === 4) setTimeout(submitCode, 260);
+}
+function submitCode() {
+  if (S.entry === KEYPAD_CODE) {
+    S.keypadOpen = true; S.unlockFlash = 1; S.overlay = null; S.entry = '';
+    sfx.clunk(); setTimeout(() => sfx.pickup(), 240);
+    progress('Lock 2 open. Take the brass key from its case.',
+      'BEEP-BEEP — green! Lock 2 releases, and across the wall the glass key case clicks unlocked.');
+  } else {
+    S.wrongCodes++; S.keypadShake = 1; S.entry = '';
+    sfx.deny();
+    say('Buzz. Wrong code' + (S.beamOn ? ' — read the glowing tiles again, left to right.' : '. Guessing four digits could take all night; find where they are written.'));
+  }
+}
+function useCrankWheel() {
+  if (S.beamOn) { say('The dome slit sits overhead and the moonbeam holds the code on the tiles: 4 · 1 · 7 · 3.'); return; }
+  if (!S.hasCrank && !S.inventory.includes('crank')) {
+    sfx.deny();
+    say('A dome wheel with an empty square socket. It wants a crank handle — the kind a locked compartment might hide.');
+    return;
+  }
+  S.hasCrank = true; S.beamOn = true; S.selected = null;
+  sfx.creak(); setTimeout(() => sfx.clunk(), 700);
+  progress('The moonbeam lit a code. Enter it on the keypad.',
+    'You slot the crank in and heave. The whole dome groans around until the slit faces the moon — and the beam falls on four floor tiles, lighting digits: 4 · 1 · 7 · 3.');
+}
+function takeKey() {
+  if (S.hasKey) { say('The case is empty. The key is in your pocket, warm and heavy.'); return; }
+  if (!S.keypadOpen) {
+    sfx.deny();
+    say('A brass key behind glass, lit by a red lock-light. The case answers to the keypad below it.');
+    return;
+  }
+  S.hasKey = true; give('key'); S.selected = 'key'; sfx.pickup();
+  progress('Key in hand. Turn it in the escape door.',
+    'The glass swings aside. You take the brass key. One lock left.');
+}
+function useDoor() {
+  if (S.escaped) return;
+  if (!S.hasKey) {
+    const left = [!S.dialOpen && 'the symbol dial', !S.keypadOpen && 'the keypad', 'the keyhole'].filter(Boolean);
+    sfx.deny();
+    say('The escape door will not budge. Still holding: ' + left.join(', ') + '.');
+    return;
+  }
+  S.escaped = true; S.overlay = null; S.selected = null;
+  sfx.clunk(); setTimeout(() => { sfx.creak(); sfx.win(); }, 350);
+  progress('You escaped the Drowned Observatory!',
+    'The key turns like it was oiled yesterday. Dawn, gulls, and dry land — you are out!');
+}
+function registerHotspots() {
+  if (S.overlay || S.escaped) return;
+  const hs = (x, y, w, h, label, fn) => clickables.push({ x, y, w, h, label, fn });
+  hs(966, 60, 228, 124, 'Stained-glass mosaic', () => { S.overlay = 'mosaic'; sfx.click(); });
+  hs(976, 190, 216, 366, S.hasKey ? 'Escape door — use the brass key' : 'Escape door (3 locks)', useDoor);
+  hs(1000, 216, 168, 66, 'Lock 1: symbol dial', openDial);
+  hs(886, 330, 78, 130, 'Lock 2: keypad', openKeypad);
+  hs(886, 190, 78, 112, 'Glass key case', takeKey);
+  hs(232, 162, 208, 208, 'Star chart', () => { S.overlay = 'chart'; sfx.click(); });
+  hs(36, 164, 176, 392, 'Bookshelf of star atlases', () => {
+    sfx.click();
+    say('Atlases, tide tables, a novel with a drowned lighthouse on the cover. The red book is pulled halfway out — someone left in a hurry.');
+  });
+  hs(240, 420, 130, 44, 'Keeper’s logbook', () => { S.overlay = 'logbook'; sfx.click(); });
+  hs(376, 380, 76, 76, 'Globe', () => {
+    if (!S.hasToken) {
+      S.hasToken = true; give('token'); sfx.pickup();
+      say('The globe rattles. A brass star token was taped under the southern ocean. Lucky find — into your pocket.');
+    } else say('The globe spins freely now, oceans and all. Nothing else rattles.');
+  });
+  hs(520, 190, 300, 280, 'Great refractor telescope', () => { S.overlay = 'telescope'; sfx.click(); });
+  hs(446, 356, 92, 104, 'Dome wheel', useCrankWheel);   // after the telescope: wins their overlap
+  hs(838, 164, 64, 380, 'Tide gauge', () => {
+    sfx.click();
+    say('The tide gauge reads ' + (0.34 + Math.min(0.52, S.seconds / 900) * 6).toFixed(1) +
+        ' metres and climbing. At 6 the books get wet. No pressure.');
+  });
+  hs(438, 92, 64, 84, 'Lantern', () => {
+    S.lanternWarm = !S.lanternWarm; sfx.click();
+    say(S.lanternWarm ? 'You trim the lantern warm and golden. The room almost looks cosy. Almost.'
+                      : 'You turn the lantern to a cold blue flame. The shadows lean closer.');
+  });
+  hs(500, 566, 280, 60, S.beamOn ? 'Moonlit floor tiles: 4 · 1 · 7 · 3' : 'Wet floor tiles', () => {
+    sfx.click();
+    say(S.beamOn ? 'Four tiles glow in the moonbeam: 4 · 1 · 7 · 3. A code, written by the sky itself.'
+                 : 'Four oddly pale floor tiles, worn smooth. As if something is meant to shine on them.');
+  });
+  hs(560, 586, 108, 40, 'Drain grate', () => {   // after the tiles: wins their overlap
+    if (!S.grateMoved) {
+      S.grateMoved = true; sfx.creak();
+      say('You heave the grate aside. Below: black water, a lost button, and your own reflection looking unimpressed.');
+    } else say('Black water under the grate. Something small glints, far too deep to reach.');
+  });
+}
+
+/* ---------------- overlays ---------------- */
+function panel(w, h, title) {
+  rect(0, 54, W, BAR_Y - 54, 'rgba(4,8,18,0.72)');
+  const x = (W - w) / 2, y = 54 + (BAR_Y - 54 - h) / 2;
+  rr(x, y, w, h, 18); ctx.fillStyle = grad(x, y, w, h, [[0, '#1d2c50'], [1, '#111c36']]); ctx.fill();
+  ctx.strokeStyle = '#c9a24d'; ctx.lineWidth = 2.4; ctx.stroke();
+  text(title, x + w / 2, y + 34, 24, '#ffe9a8', 'center', 'Georgia, serif', 'bold');
+  button(x + w - 52, y + 14, 38, 38, '✕', () => { S.overlay = null; sfx.click(); }, { tip: 'Close (Esc)' });
+  return { x, y, w, h };
+}
+function drawOverlay(t) {
+  if (!S.overlay) return;
+  if (S.overlay === 'dial') {
+    const p = panel(620, 380, '🔒  LOCK 1 — THE SYMBOL DIAL');
+    wrap('Click a ring (or use ← → and ↑ ↓) to turn it. The right order is hidden in plain sight somewhere in this room.',
+         p.x + p.w / 2, p.y + 76, 520, 22, 16, '#bcd2f5', 'center');
+    S.dial.forEach((v, i) => {
+      const cx = p.x + 140 + i * 170, cy = p.y + 200;
+      circ(cx, cy, 66, '#0d1626');
+      ctx.strokeStyle = '#c9a24d'; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.arc(cx, cy, 66, 0, 7); ctx.stroke();
+      ctx.strokeStyle = 'rgba(201,162,77,0.4)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(cx, cy, 52, 0, 7); ctx.stroke();
+      for (let k = 0; k < 5; k++) {
+        const a = k * Math.PI * 2 / 5 - Math.PI / 2;
+        circ(cx + Math.cos(a) * 59, cy + Math.sin(a) * 59, 3, '#54679c');
+      }
+      drawSymbol(SYMBOLS[v], cx, cy, 34, '#ffe9a8');
+      text(SYMBOLS[v].toUpperCase(), cx, cy + 92, 15, '#9fb2d8', 'center', 'Georgia, serif', 'bold');
+      text('▲', cx, cy - 84, 18, '#8fa3cc', 'center');
+      text('▼', cx, cy + 84 - 22, 18, '#8fa3cc', 'center');
+      clickables.push({ x: cx - 66, y: cy - 100, w: 132, h: 100, label: 'Turn ring ' + (i + 1) + ' forward', fn: () => cycleRing(i, 1) });
+      clickables.push({ x: cx - 66, y: cy, w: 132, h: 100, label: 'Turn ring ' + (i + 1) + ' back', fn: () => cycleRing(i, -1) });
+    });
+    text('ring 1            ring 2            ring 3', p.x + p.w / 2, p.y + p.h - 26, 13.5, '#7186b0', 'center');
+  } else if (S.overlay === 'keypad') {
+    const shake = S.keypadShake > 0 ? Math.sin(t * 60) * 7 * S.keypadShake : 0;
+    const p = panel(420, 470, '🔒  LOCK 2 — KEYPAD');
+    ctx.save(); ctx.translate(shake, 0);
+    rr(p.x + 70, p.y + 62, p.w - 140, 52, 10); ctx.fillStyle = '#0e3a4a'; ctx.fill();
+    ctx.strokeStyle = '#7ce8ff'; ctx.lineWidth = 2; ctx.stroke();
+    text(S.entry.padEnd(4, '·').split('').join(' '), p.x + p.w / 2, p.y + 89, 34, '#7ce8ff', 'center', 'ui-monospace, monospace', 'bold');
+    const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', '0', 'E'];
+    keys.forEach((k, i) => {
+      const bx = p.x + 76 + (i % 3) * 92, by = p.y + 132 + Math.floor(i / 3) * 76;
+      button(bx, by, 80, 64, k === 'E' ? '⏎' : k, () => pressKey(k),
+             { size: 26, fill: k === 'E' ? '#14532d' : k === 'C' ? '#5c2430' : '#22335c',
+               tip: k === 'E' ? 'Enter code' : k === 'C' ? 'Clear' : 'Digit ' + k });
+    });
+    ctx.restore();
+    text(S.beamOn ? 'the moonbeam wrote it on the floor tiles' : 'four digits, written somewhere…',
+         p.x + p.w / 2, p.y + p.h - 24, 14, '#7186b0', 'center');
+  } else if (S.overlay === 'mosaic') {
+    const p = panel(620, 400, 'THE STAINED GLASS');
+    const panes = ['#274b8f', '#6d2b6e', '#0f6e6a'];
+    DIAL_CODE.forEach((sym, i) => {
+      const px = p.x + 70 + i * 170;
+      rr(px, p.y + 76, 140, 190, 14);
+      ctx.fillStyle = grad(px, p.y + 76, 140, 190, [[0, panes[i]], [1, '#101a30']]); ctx.fill();
+      ctx.strokeStyle = '#c9a24d'; ctx.lineWidth = 3; ctx.stroke();
+      drawSymbol(sym, px + 70, p.y + 160, 46, '#ffe9a8');
+      text(sym.toUpperCase(), px + 70, p.y + 232, 18, '#ffe9a8', 'center', 'Georgia, serif', 'bold');
+      circ(px + 70, p.y + 292, 17, '#22335c');
+      text(String(i + 1), px + 70, p.y + 293, 17, '#dbe7ff', 'center', 'Georgia, serif', 'bold');
+    });
+    wrap('Moon, star, wave — numbered left to right, glowing over the door the whole time. Hidden in plain sight.',
+         p.x + p.w / 2, p.y + p.h - 34, 540, 22, 16.5, '#bcd2f5', 'center');
+  } else if (S.overlay === 'chart') {
+    const p = panel(560, 430, 'CHART OF THE TIDE SKY');
+    rr(p.x + 40, p.y + 62, p.w - 80, 270, 10);
+    ctx.fillStyle = grad(p.x, p.y, p.w, 330, [[0, '#e8dcc0'], [1, '#d0bd92']]); ctx.fill();
+    const stars = [[70, 70], [150, 44], [230, 84], [196, 150], [290, 128], [340, 190], [258, 226], [140, 210], [84, 150]];
+    ctx.strokeStyle = 'rgba(74,53,23,0.55)'; ctx.lineWidth = 2;
+    ctx.beginPath();
+    stars.forEach(([sx, sy], i) => i ? ctx.lineTo(p.x + 40 + sx, p.y + 62 + sy) : ctx.moveTo(p.x + 40 + sx, p.y + 62 + sy));
+    ctx.stroke();
+    stars.forEach(([sx, sy], i) => drawSymbol('star', p.x + 40 + sx, p.y + 62 + sy, i % 3 ? 8 : 13, '#7a5210'));
+    ctx.strokeStyle = 'rgba(168,50,50,0.85)'; ctx.lineWidth = 2.6;
+    for (const i of [1, 4, 6]) { ctx.beginPath(); ctx.arc(p.x + 40 + stars[i][0], p.y + 62 + stars[i][1], 20, 0, 7); ctx.stroke(); }
+    wrap('Red circles, pencilled magnitudes, a keeper’s warning: “magnitudes lie. trust the glass.” This chart is a decoy — or a lesson.',
+         p.x + p.w / 2, p.y + p.h - 52, 480, 22, 16, '#bcd2f5', 'center');
+  } else if (S.overlay === 'logbook') {
+    const p = panel(600, 420, 'THE KEEPER’S LOGBOOK');
+    rr(p.x + 44, p.y + 64, p.w - 88, 268, 8); ctx.fillStyle = '#e8dcc0'; ctx.fill();
+    line(p.x + p.w / 2, p.y + 64, p.x + p.w / 2, p.y + 332, '#b8a67e', 2);
+    const linesL = ['12 Oct — Tide took the', 'causeway again. Door', 'locks set: glass, moon,', 'key. In that order,', 'always. Wrote it where', 'only I would look: up.'];
+    const linesR = ['13 Oct — If you are', 'reading this, the door', 'has you too. Sorry.', 'Crank the sky open,', 'read the floor, take', 'the key. — M.'];
+    linesL.forEach((s, i) => text(s, p.x + 70, p.y + 96 + i * 34, 17.5, '#4a3517', 'left'));
+    linesR.forEach((s, i) => text(s, p.x + p.w / 2 + 26, p.y + 96 + i * 34, 17.5, '#4a3517', 'left'));
+    text('glass → moon → key. the chain, in the keeper’s own hand.', p.x + p.w / 2, p.y + p.h - 30, 15, '#9fb2d8', 'center');
+  } else if (S.overlay === 'telescope') {
+    const p = panel(560, 430, 'THROUGH THE GREAT REFRACTOR');
+    const cx = p.x + p.w / 2, cy = p.y + 216, r = 148;
+    circ(cx, cy, r + 8, '#6e521f'); circ(cx, cy, r, '#050b1a');
+    ctx.save(); ctx.beginPath(); ctx.arc(cx, cy, r, 0, 7); ctx.clip();
+    const R = rng(23);
+    for (let i = 0; i < 170; i++) {
+      const a = R() * 7, d = Math.sqrt(R()) * r;
+      circ(cx + Math.cos(a) * d, cy + Math.sin(a) * d, R() * 1.7 + 0.4,
+           'rgba(220,232,255,' + (0.4 + R() * 0.6).toFixed(2) + ')');
+    }
+    circ(cx + 52, cy - 44, 40, '#e9f1ff'); circ(cx + 38, cy - 56, 8, '#c9d6ee'); circ(cx + 66, cy - 30, 6, '#c9d6ee');
+    drawSymbol('star', cx - 74, cy + 52, 13, '#ffe9a8');
+    drawSymbol('comet', cx - 30, cy - 84, 15, '#bfe0ff');
+    ctx.restore();
+    text(S.beamOn ? 'the moon, dead centre. beautiful — and useful.' : 'the moon, off to one side of the slit. if only the dome could turn…',
+         cx, p.y + p.h - 28, 15.5, '#9fb2d8', 'center');
+  } else if (S.overlay === 'help') {
+    const p = panel(640, 440, 'HOW TO ESCAPE');
+    const rows = [
+      ['🖱  Mouse', 'Hover to identify anything; click to examine or use it.'],
+      ['⌨  Keyboard', 'Tab + Enter to interact · digits type on the keypad · Esc closes panels.'],
+      ['🎒  Inventory', 'Click an item (or press 1–4) to hold it, then click where it belongs.'],
+      ['🔒  Three locks', 'Dial → keypad → key. Each lock you open arms the next one.'],
+      ['💡  Hints', 'Press H any time. Hints escalate; after 40s stuck, the button pulses.'],
+      ['🌊  The tide', 'It rises, the gauge climbs, but it will not drown you. Take your time.'],
+    ];
+    rows.forEach(([k, v], i) => {
+      text(k, p.x + 48, p.y + 96 + i * 52, 17, '#ffe9a8', 'left', 'Georgia, serif', 'bold');
+      wrap(v, p.x + 212, p.y + 96 + i * 52, 380, 21, 15.5, '#dbe7ff');
+    });
+  }
+}
+function drawWin(t) {
+  if (!S.escaped) return;
+  const a = Math.min(1, Math.max(0, S.doorAnim - 0.35) * 1.8);
+  if (a <= 0) return;
+  ctx.save(); ctx.globalAlpha = a;
+  const w = 560, h = 330, x = 120, y = 150;
+  rr(x, y, w, h, 20); ctx.fillStyle = 'rgba(10,18,36,0.92)'; ctx.fill();
+  ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 2.6; ctx.stroke();
+  drawSymbol('sun', x + w / 2, y + 62, 30, '#ffd98a');
+  text('YOU ESCAPED!', x + w / 2, y + 122, 40, '#ffe9a8', 'center', 'Georgia, serif', 'bold');
+  text('The Drowned Observatory keeps its secrets. You keep the dawn.', x + w / 2, y + 158, 16.5, '#bcd2f5', 'center');
+  const stars = S.hintsUsed === 0 ? '★★★  flawless — no hints' : S.hintsUsed <= 2 ? '★★☆  sharp-eyed' : '★☆☆  out is out';
+  text('⏱  ' + fmtTime(S.seconds) + '      💡 hints: ' + S.hintsUsed + '      wrong codes: ' + S.wrongCodes,
+       x + w / 2, y + 196, 17, '#dbe7ff', 'center', 'ui-monospace, monospace', 'bold');
+  text(stars + (S.hasToken ? '   ·   star token found ✦' : '   ·   a star token still hides inside'),
+       x + w / 2, y + 228, 16, '#ffd98a', 'center');
+  ctx.restore();
+  if (a > 0.6) button(x + w / 2 - 130, y + h - 66, 260, 48, '↻  Play again  (R)', restart, { size: 18, fill: '#14532d', stroke: '#5ee88a' });
+}
+function restart() {
+  S = freshState(); shotMode = false; focusIdx = -1;
+  sfx.click();
+  say('The tide slams the door again. Three locks. You know the way — or do you?');
+}
+
+/* ---------------- input ---------------- */
+function toGame(e) {
+  const r = canvas.getBoundingClientRect();
+  const px = (e.clientX - r.left) * devicePixelRatio, py = (e.clientY - r.top) * devicePixelRatio;
+  return { x: (px - viewX) / viewScale, y: (py - viewY) / viewScale };
+}
+canvas.addEventListener('pointermove', (e) => { mouse = toGame(e); });
+canvas.addEventListener('pointerdown', (e) => {
+  audio(); S.started = true;
+  mouse = toGame(e);
+  const hit = [...clickables].reverse().find(c =>
+    mouse.x >= c.x && mouse.x <= c.x + c.w && mouse.y >= c.y && mouse.y <= c.y + c.h);
+  if (hit) { focusIdx = clickables.indexOf(hit); hit.fn(); }
+});
+let dialFocus = 0;
+addEventListener('keydown', (e) => {
+  audio(); S.started = true;
+  const k = e.key;
+  if (k === 'Tab') {
+    e.preventDefault();
+    focusIdx = (focusIdx + (e.shiftKey ? -1 : 1) + clickables.length) % Math.max(1, clickables.length);
+    return;
+  }
+  if ((k === 'Enter' || k === ' ') && focusIdx >= 0 && clickables[focusIdx] && S.overlay !== 'keypad') {
+    e.preventDefault(); clickables[focusIdx].fn(); return;
+  }
+  if (k === 'Escape') { S.overlay = null; return; }
+  if (k === 'h' || k === 'H') { useHint(); return; }
+  if (k === 'm' || k === 'M') { toggleMute(); return; }
+  if ((k === 'r' || k === 'R') && S.escaped) { restart(); return; }
+  if (k >= '1' && k <= '4' && S.overlay !== 'keypad') {
+    const item = S.inventory[Number(k) - 1];
+    if (item) selectItem(item);
+    return;
+  }
+  if (S.overlay === 'keypad') {
+    if (k >= '0' && k <= '9') pressKey(k);
+    else if (k === 'Backspace') { S.entry = S.entry.slice(0, -1); sfx.tick(); }
+    else if (k === 'Enter') submitCode();
+  }
+  if (S.overlay === 'dial') {
+    if (k === 'ArrowRight') dialFocus = (dialFocus + 1) % 3;
+    if (k === 'ArrowLeft') dialFocus = (dialFocus + 2) % 3;
+    if (k === 'ArrowUp') cycleRing(dialFocus, 1);
+    if (k === 'ArrowDown') cycleRing(dialFocus, -1);
+  }
+});
+
+/* ---------------- screenshot staging (?shot=start|dial|keypad|end) ---------------- */
+function stageShot(name) {
+  S = freshState(); S.started = true;
+  if (name === 'dial') {
+    S.seconds = 74; S.dial = [0, 1, 3];   // moon, star, comet — one ring away
+    S.overlay = 'dial';
+    S.objective = 'Open lock 1: the symbol dial.';
+    say('Three brass rings, five symbols each. Somewhere, the order is written in plain sight.');
+  } else if (name === 'keypad') {
+    S.seconds = 168; S.dial = [0, 1, 2]; S.dialOpen = true;
+    give('crank'); S.hasCrank = true; S.beamOn = true; S.beamAnim = 1;
+    S.overlay = 'keypad'; S.entry = '41';
+    S.objective = 'The moonbeam lit a code. Enter it on the keypad.';
+    say('The keypad hums. Four digits, left to right, as the moonbeam wrote them on the tiles.');
+  } else if (name === 'end') {
+    S.seconds = 222; S.dial = [0, 1, 2]; S.dialOpen = true;
+    give('crank'); give('key'); give('token');
+    S.hasCrank = true; S.beamOn = true; S.beamAnim = 1;
+    S.keypadOpen = true; S.hasKey = true; S.hasToken = true;
+    S.escaped = true; S.doorAnim = 1; S.hintsUsed = 1;
+    S.objective = 'You escaped the Drowned Observatory!';
+    say('The key turns like it was oiled yesterday. Dawn, gulls, and dry land — you are out!');
+  } else {
+    S.seconds = 12;
+    say('The tide slammed the observatory door and its three locks clicked shut. Find a way out.');
+  }
+}
+if (shotMode) stageShot(shotName);
+
+/* ---------------- main loop ---------------- */
+let last = performance.now(), dripAt = 2;
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const t = shotMode ? 2.6 : now / 1000;
+  if (!shotMode) {
+    if (S.started && !S.escaped) {
+      S.seconds += dt; S.stall += dt;
+      if (S.stall > 40 && !S.stallWarned) {
+        S.stallWarned = true;
+        say('The water creeps higher. Stuck? Press H — a hint costs nothing but pride.');
+      }
+    }
+    if (S.beamOn && S.beamAnim < 1) S.beamAnim = Math.min(1, S.beamAnim + dt * 0.55);
+    if (S.escaped && S.doorAnim < 1) S.doorAnim = Math.min(1, S.doorAnim + dt * 0.7);
+    if (S.unlockFlash > 0) S.unlockFlash = Math.max(0, S.unlockFlash - dt * 1.6);
+    if (S.keypadShake > 0) S.keypadShake = Math.max(0, S.keypadShake - dt * 2.4);
+    dripAt -= dt;
+    if (dripAt <= 0) { dripAt = 1.6 + Math.random() * 3.4; if (AC && !muted) sfx.drip(); }
+  }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  rect(0, 0, canvas.width, canvas.height, '#060a14');
+  ctx.setTransform(viewScale, 0, 0, viewScale, viewX, viewY);
+  clickables = [];
+  drawRoom(t);
+  registerHotspots();
+  drawHUD(t);
+  drawOverlay(t);
+  drawWin(t);
+  // hover / keyboard-focus highlight + tooltip
+  hover = [...clickables].reverse().find(c =>
+    mouse.x >= c.x && mouse.x <= c.x + c.w && mouse.y >= c.y && mouse.y <= c.y + c.h) || null;
+  const focus = focusIdx >= 0 ? clickables[focusIdx] : null;
+  for (const [c, col] of [[hover, 'rgba(255,217,138,0.9)'], [focus, 'rgba(124,232,255,0.9)']]) {
+    if (!c) continue;
+    ctx.strokeStyle = col; ctx.lineWidth = 2.4;
+    rr(c.x - 3, c.y - 3, c.w + 6, c.h + 6, 10); ctx.stroke();
+  }
+  canvas.style.cursor = hover ? 'pointer' : 'default';
+  if (hover && !shotMode) {
+    ctx.font = 'bold 14px Georgia, serif';
+    const tw = ctx.measureText(hover.label).width + 22;
+    const tx = Math.min(W - tw - 8, Math.max(8, mouse.x + 16));
+    const ty = Math.max(62, mouse.y - 40);
+    rr(tx, ty, tw, 30, 8); ctx.fillStyle = 'rgba(10,18,36,0.94)'; ctx.fill();
+    ctx.strokeStyle = '#c9a24d'; ctx.lineWidth = 1.4; ctx.stroke();
+    text(hover.label, tx + tw / 2, ty + 16, 14, '#ffe9a8', 'center', 'Georgia, serif', 'bold');
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
